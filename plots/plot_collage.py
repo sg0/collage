@@ -16,6 +16,8 @@ Figure kinds (--kind, comma separated, default all):
             algorithms only (CSV files with the wire columns)
   best      heatmap nodes x size: speedup of the best algorithm over native MPI,
             with the winner's name in each cell (+ best_algorithms.csv, the table view)
+  nccl      the same heatmap against the NCCL baseline (speedup of the best collage
+            algorithm over NCCL; + best_vs_nccl.csv)
   scaling   latency vs node count at a few message sizes (also covers barrier)
   layout    aggregate bandwidth (--bw: bus or alg) vs size per algorithm, one line per group layout
             (world / node / cross / stride:K / group:M / random:P, i.e. --split-mask
@@ -30,6 +32,12 @@ Figure kinds (--kind, comma separated, default all):
   buffers   host-memory / GPU-memory latency ratio vs size (GPU studies)
   transport CUDA-aware MPI / stream-triggered latency ratio vs size, per
             transport (GPU runs with --transport cray|mpich|acx, TRANSPORTS=...)
+
+NCCL baseline. Rows with algorithm "nccl" (tools/nccl2collage.py, written by
+scripts/nccl_baseline_gpu.sbatch) are drawn as one more series next to native
+MPI (grey, dash-dot) in every GPU-buffer figure with the same collective, PPN,
+layout, type, op and root, whatever the study, reduce mode or transport of
+the collage rows; --baseline none leaves them out.
 
 Each figure is written for every combination of the "configuration" columns
 present in the data (study, buffers, ppn, layout, type, op, ...); narrow it
@@ -60,6 +68,8 @@ MARKERS = ["o", "s", "^", "D", "v", "P", "X", "<", ">", "h"]
 SURFACE, INK, INK2, MUTED = "#fcfcfb", "#0b0b0b", "#52514e", "#898781"
 GRID, AXIS = "#e1e0d9", "#c3c2b7"
 NATIVE_COLOR = INK            # the MPI library baseline: neutral ink, dashed
+NCCL_COLOR = INK2             # the NCCL baseline: neutral grey, dash-dot
+BASELINES = ("native", "nccl")  # not collage algorithms: never "best", drawn last
 DIVERGING = LinearSegmentedColormap.from_list("speedup", ["#e34948", "#f0efec", "#2a78d6"])
 
 # algorithm order per collective, as in collage --list: colours follow the
@@ -160,7 +170,32 @@ def human_bytes(b):
 # --------------------------------------------------------------------------
 # loading
 # --------------------------------------------------------------------------
-def load(paths):
+def attach_baselines(df):
+    """copy each NCCL row into every GPU-buffer configuration of the collage rows that it matches
+    (collective, PPN, layout, type, op, root), taking over their study, reduce mode and transport;
+    NCCL rows that match none keep their own (study nccl)"""
+    base = df[df["algorithm"] == "nccl"]
+    rest = df[df["algorithm"] != "nccl"]
+    if base.empty:
+        return df
+    keys = ["collective", "ranks_per_node", "layoutname", "type", "op", "root"]
+    own = ["study", "gpu_reduce", "transport"]
+    targets = rest[rest["buffers"] == "gpu"][keys + own].drop_duplicates()
+    for c in keys:  # same dtypes on both sides of the merge
+        targets[c] = targets[c].astype(str)
+    b = base.copy()
+    for c in keys:
+        b[c] = b[c].astype(str)
+    copied = b.drop(columns=own).merge(targets, on=keys, how="inner")
+    unmatched = b.merge(targets[keys].drop_duplicates(), on=keys, how="left", indicator=True)
+    unmatched = unmatched[unmatched["_merge"] == "left_only"].drop(columns="_merge")
+    out = pd.concat([copied, unmatched], ignore_index=True)
+    for c in ("ranks_per_node", "root"):
+        out[c] = pd.to_numeric(out[c], errors="coerce")
+    return pd.concat([rest, out[rest.columns]], ignore_index=True)
+
+
+def load(paths, baseline="nccl"):
     files = []
     for p in paths:
         if os.path.isdir(p):
@@ -226,6 +261,7 @@ def load(paths):
     df["layoutname"] = df.apply(layoutname, axis=1)
     # study name from the job tag (study=...), "-" for files written outside the job scripts
     df["study"] = df["tag"].astype(str).str.extract(r"study=([^;]+)", expand=False).fillna("-")
+    df = attach_baselines(df) if baseline == "nccl" else df[df["algorithm"] != "nccl"]
 
     df = df[df["status"].isin(["ok"])].copy()
     for c in ("avg_us", "aggbw_MBps", "busbw_MBps", "aggbusbw_MBps", "wirebw_MBps", "traffic", "bytes", "nodes", "ranks_per_node", "ranks"):
@@ -249,7 +285,7 @@ def apply_filters(df, a):
         if v is not None:
             df = df[df[col].isin(v)]
     if a.algos:
-        keep = set(a.algos.split(",")) | {"native"}
+        keep = set(a.algos.split(",")) | set(BASELINES)
         df = df[df["algorithm"].isin(keep)]
     return df
 
@@ -260,7 +296,7 @@ def apply_filters(df, a):
 # --------------------------------------------------------------------------
 def series_styles(coll, variants_by_algo):
     order = ALGOS.get(coll, [])
-    extra = sorted(a for a in variants_by_algo if a not in order and a != "native")
+    extra = sorted(a for a in variants_by_algo if a not in order and a not in BASELINES)
     styles = {}
     for i, algo in enumerate(order + extra):
         if algo not in variants_by_algo:
@@ -272,6 +308,8 @@ def series_styles(coll, variants_by_algo):
             styles[var] = dict(color=color, ls=ls, marker=MARKERS[i % len(MARKERS)], lw=1.5, zorder=3)
     for var in variants_by_algo.get("native", []):
         styles[var] = dict(color=NATIVE_COLOR, ls=(0, (5, 2)), marker="", lw=1.8, zorder=4)
+    for var in variants_by_algo.get("nccl", []):
+        styles[var] = dict(color=NCCL_COLOR, ls=(0, (6, 1.5, 1.5, 1.5)), marker="*", lw=1.8, zorder=4)
     return styles
 
 
@@ -295,7 +333,7 @@ def series_order(styles, coll):
     rank = {a: i for i, a in enumerate(ALGOS.get(coll, []))}
     def key(v):
         base = v.split("[")[0]
-        return (base == "native", rank.get(base, 99), v)
+        return (base in BASELINES, BASELINES.index(base) if base in BASELINES else -1, rank.get(base, 99), v)
     return sorted(styles, key=key)
 
 
@@ -406,35 +444,49 @@ def fig_vs_size(df, a, ycol, scale, ylabel, what, subdir, positive=False):
 
 
 def best_table(df):
-    """best non-native algorithm per configuration, node count and size, vs native"""
+    """best collage algorithm per configuration, node count and size, vs native MPI and vs NCCL"""
     keys = ["collective", "nodes", "bytes"] + CONFIG_COLS
-    p2p = df[df["algorithm"] != "native"]
+    p2p = df[~df["algorithm"].isin(BASELINES)]
     nat = df[df["algorithm"] == "native"][keys + ["avg_us"]].rename(columns={"avg_us": "native_us"})
+    nccl = df[df["algorithm"] == "nccl"][keys + ["avg_us"]].rename(columns={"avg_us": "nccl_us"})
     idx = p2p.groupby(keys, dropna=False)["avg_us"].idxmin()
     best = p2p.loc[idx, keys + ["variant", "avg_us"]].rename(columns={"variant": "best_algorithm",
                                                                       "avg_us": "best_us"})
-    out = best.merge(nat, on=keys, how="left")
+    out = best.merge(nat, on=keys, how="left").merge(nccl, on=keys, how="left")
     out["speedup_vs_native"] = out["native_us"] / out["best_us"]
+    out["speedup_vs_nccl"] = out["nccl_us"] / out["best_us"]
+    out["native_vs_nccl"] = out["nccl_us"] / out["native_us"]
+    out.loc[(out["bytes"] == 0) | ~np.isfinite(out["speedup_vs_nccl"]) | (out["speedup_vs_nccl"] <= 0),
+            "speedup_vs_nccl"] = np.nan
     # MPI libraries return immediately for empty messages: no meaningful speedup at 0 B
     out.loc[(out["bytes"] == 0) | ~np.isfinite(out["speedup_vs_native"]) | (out["speedup_vs_native"] <= 0),
             "speedup_vs_native"] = np.nan
     return out.sort_values(keys)
 
 
-def fig_best(df, a):
+def fig_best(df, a, ref="native"):
+    """heatmap of the best collage algorithm per cell, coloured by its speedup over ref (native or nccl)"""
     made = []
     table = best_table(df)
     os.makedirs(a.out, exist_ok=True)
-    table.to_csv(os.path.join(a.out, "best_algorithms.csv"), index=False)
+    col = f"speedup_vs_{ref}"
+    refname = {"native": "native MPI", "nccl": "NCCL"}[ref]
+    if ref == "native":
+        table.to_csv(os.path.join(a.out, "best_algorithms.csv"), index=False)
+    else:
+        table = table.dropna(subset=["nccl_us"])
+        if table.empty:
+            return made
+        table.to_csv(os.path.join(a.out, "best_vs_nccl.csv"), index=False)
     for coll, dc in table[(table["collective"] != "barrier") & (table["bytes"] > 0)].groupby("collective"):
         groups, cols = config_groups(dc)
         for key, d in groups:
-            d = d.dropna(subset=["speedup_vs_native"])
+            d = d.dropna(subset=[col])
             if d.empty:
                 continue
             sizes = sorted(d["bytes"].unique())
             nodes = sorted(d["nodes"].unique())
-            sp = d.pivot_table(index="nodes", columns="bytes", values="speedup_vs_native", aggfunc="first")
+            sp = d.pivot_table(index="nodes", columns="bytes", values=col, aggfunc="first")
             names = d.pivot_table(index="nodes", columns="bytes", values="best_algorithm", aggfunc="first")
             sp = sp.reindex(index=nodes, columns=sizes)
             names = names.reindex(index=nodes, columns=sizes)
@@ -442,7 +494,7 @@ def fig_best(df, a):
             lim = max(1.0, float(np.nanmax(np.abs(logsp.values))))
             fig, ax = plt.subplots(figsize=(max(6.0, 0.62 * len(sizes) + 2.4), 0.55 * len(nodes) + 1.9))
             sns.heatmap(logsp, ax=ax, cmap=DIVERGING, norm=TwoSlopeNorm(0.0, -lim, lim), linewidths=2,
-                        linecolor=SURFACE, cbar_kws={"label": "speedup vs native"},
+                        linecolor=SURFACE, cbar_kws={"label": f"speedup vs {refname}"},
                         annot=names.map(lambda v: abbreviate(v) if isinstance(v, str) else "").values,
                         fmt="", annot_kws={"fontsize": 6.5, "color": INK})
             cb = ax.collections[0].colorbar
@@ -454,10 +506,11 @@ def fig_best(df, a):
             ax.set_xlabel("message size (bytes)")
             ax.set_ylabel("nodes")
             ax.set_title(f"{coll}: best collage algorithm per cell\n{config_label(cols, key)}\n"
-                         f"colour: its speedup over native MPI (blue faster, red slower); 0 B omitted",
+                         f"colour: its speedup over {refname} (blue faster, red slower); 0 B omitted",
                          loc="left", fontsize=8.5)
             fig.tight_layout()
-            made.append(save(fig, os.path.join(a.out, "best"), f"{coll}__{config_slug(cols, key)}", a.formats))
+            made.append(save(fig, os.path.join(a.out, "best" if ref == "native" else "nccl"),
+                             f"{coll}__{config_slug(cols, key)}", a.formats))
     return made
 
 
@@ -570,7 +623,7 @@ def fig_layout(df, a):
                                 marker=st["marker"], lw=1.8 if l == "world" else 1.5, markeredgecolor=SURFACE,
                                 markeredgewidth=0.8, zorder=4 if l == "world" else 3)
                     plain_log_y(ax)
-                    ax.set_title(var, color=NATIVE_COLOR if var == "native" else INK)
+                    ax.set_title(var, color=NCCL_COLOR if var == "nccl" else INK)
                 for ax in axes.flat[len(variants):]:
                     ax.set_visible(False)
                 for ax in axes[:, 0]:
@@ -655,8 +708,8 @@ def fig_buffers(df, a):
 
 def fig_transport(df, a):
     """latency(plain CUDA-aware MPI) / latency(stream-triggered transport), GPU buffers"""
-    # native calls the library's collective whatever the transport: left out
-    g = df[(df["buffers"] == "gpu") & (df["algorithm"] != "native")]
+    # native and nccl call a library's collective whatever the transport: left out
+    g = df[(df["buffers"] == "gpu") & ~df["algorithm"].isin(BASELINES)]
     if g["transport"].nunique() < 2 or "mpi" not in set(g["transport"]):
         return []
     keys = ["study", "collective", "variant", "algorithm", "nodes", "bytes", "ranks_per_node", "layoutname", "type",
@@ -678,7 +731,8 @@ def fig_random(df, a):
     """aggregate bandwidth (--bw) vs p of --split-mask PPN:p (node layout = p 0), at a few sizes"""
     bwcol, bwname = ("aggbusbw_MBps", "aggregate bus bandwidth") if a.bw == "bus" else ("aggbw_MBps", "aggregate bandwidth")
     made = []
-    d0 = df[(df["collective"] != "barrier") & df[bwcol].notna() & (df["bytes"] > 0)].copy()
+    d0 = df[(df["collective"] != "barrier") & df[bwcol].notna() & (df["bytes"] > 0)
+            & (df["algorithm"] != "nccl")].copy()  # NCCL_TESTS_SPLIT has no random groups
     d0["p"] = d0["layoutname"].map(random_p)
     d0.loc[d0["layoutname"] == "node", "p"] = 0.0
     d0 = d0.dropna(subset=["p"])
@@ -735,11 +789,12 @@ def fig_tunables(df, a):
                 dn = d[d["nodes"] == n]
                 vba = variants_of(dn)
                 algos = [al for al in ALGOS.get(coll, []) + sorted(set(vba) - set(ALGOS.get(coll, [])))
-                         if al in vba and al != "native" and len(vba[al]) > 1]
+                         if al in vba and al not in BASELINES and len(vba[al]) > 1]
                 if not algos:
                     continue
                 sizes = sorted(dn["bytes"].unique())
                 nat = dn[dn["algorithm"] == "native"].set_index("bytes")["avg_us"]
+                ncc = dn[dn["algorithm"] == "nccl"].set_index("bytes")["avg_us"]
                 mats = []
                 for al in algos[: a.max_panels]:
                     vars_ = sorted(vba[al], key=lambda v: (len(v), v))
@@ -747,6 +802,8 @@ def fig_tunables(df, a):
                                                              aggfunc="first").reindex(index=vars_, columns=sizes)
                     if not nat.empty:
                         m.loc["native"] = nat.reindex(sizes).values
+                    if not ncc.empty:
+                        m.loc["nccl"] = ncc.reindex(sizes).values
                     ratio = m / m.min(axis=0)
                     mats.append((al, m, ratio))
                     for b in sizes:
@@ -776,7 +833,7 @@ def fig_tunables(df, a):
                     ax.set_yticks(np.arange(len(labels)) + 0.5)
                     ax.set_yticklabels(labels, rotation=0, fontsize=6.5)
                     for t, v in zip(ax.get_yticklabels(), ratio.index):
-                        if v == "native":
+                        if v in BASELINES:
                             t.set_color(MUTED)
                     ax.set_ylabel("")
                     ax.set_title(al, loc="left", fontsize=9)
@@ -791,7 +848,7 @@ def fig_tunables(df, a):
                 cax.yaxis.set_minor_locator(matplotlib.ticker.NullLocator())
                 cax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}×"))
                 fig.suptitle(f"{coll}: tunable settings, {int(n)} nodes  ·  {config_label(cols, key)}\n"
-                             f"● fastest row at that size (native included); 0 B omitted",
+                             f"● fastest row at that size (native and nccl included); 0 B omitted",
                              x=0.02, ha="left", fontsize=10)
                 made.append(save(fig, os.path.join(a.out, "tunables"), f"{coll}__{int(n)}N__{config_slug(cols, key)}",
                                  a.formats))
@@ -807,11 +864,13 @@ def main():
     ap.add_argument("inputs", nargs="+", help="directories (searched recursively) or CSV files")
     ap.add_argument("-o", "--out", default="figs", help="output directory (default figs)")
     ap.add_argument("--kind", default="all",
-                    help="latency,best,scaling,layout,random,tunables,ppn,buffers,transport or all")
+                    help="latency,busbw,wirebw,best,nccl,scaling,layout,random,tunables,ppn,buffers,transport or all")
     ap.add_argument("--study", help="only these studies (algos,split,tunables; from the job tag)")
     ap.add_argument("--formats", default="png,pdf", help="image formats (default png,pdf)")
     ap.add_argument("--coll", help="only these collectives (comma list)")
-    ap.add_argument("--algos", help="only these algorithms (native is always kept)")
+    ap.add_argument("--algos", help="only these algorithms (native and nccl are always kept)")
+    ap.add_argument("--baseline", choices=["nccl", "none"], default="nccl",
+                    help="draw the NCCL baseline rows (tools/nccl2collage.py) next to native MPI (default nccl)")
     ap.add_argument("--nodes", help="only these node counts")
     ap.add_argument("--ppn", help="only these ranks-per-node values")
     ap.add_argument("--layout", help="only these layouts (world,node,cross,stride:2,random:0.5,group:512,...)")
@@ -827,11 +886,11 @@ def main():
     ap.add_argument("--max-panels", type=int, default=12, help="algorithm panels in layout/tunables figures")
     a = ap.parse_args()
     a.formats = a.formats.split(",")
-    kinds = (["latency", "busbw", "wirebw", "best", "scaling", "layout", "random", "tunables", "ppn", "buffers", "transport"]
+    kinds = (["latency", "busbw", "wirebw", "best", "nccl", "scaling", "layout", "random", "tunables", "ppn", "buffers", "transport"]
              if a.kind == "all" else a.kind.split(","))
 
     theme()
-    df = apply_filters(load(a.inputs), a)
+    df = apply_filters(load(a.inputs, a.baseline), a)
     if df.empty:
         sys.exit("no data left after filtering")
     print(f"{len(df)} measurements: {df['collective'].nunique()} collectives, nodes "
@@ -848,6 +907,8 @@ def main():
             made = fig_wirebw(df, a)
         elif k == "best":
             made = fig_best(df, a)
+        elif k == "nccl":
+            made = fig_best(df, a, ref="nccl")
         elif k == "scaling":
             made = fig_vs(df, a, "nodes", "nodes", "scaling")
         elif k == "ppn":

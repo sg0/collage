@@ -34,6 +34,7 @@ HPC ahead.
 | `bench.hpp` | one runner per collective (buffers, init, native reference, verification), the sweep/timing harness, CSV output |
 | `bench.cpp` | command-line driver, runtime datatype dispatch |
 | `tools/collage2goal.py`, `tools/collage2dumpi.py`, `tools/collage_trace.py` | trace converters for network simulators: GOAL (LogGOPSim, ATLAHS) and SST DUMPI (SST/macro), and the trace reader they share |
+| `tools/nccl2collage.py` | nccl-tests results (JSON or stdout) → collage CSV rows (algorithm `nccl`), the NCCL baseline in the plots |
 | `scripts/` | Slurm job scripts for parameter studies on NERSC Perlmutter (see [scripts/README.md](scripts/README.md)) |
 | `plots/plot_collage.py` | seaborn figures from the CSV output of those studies (or any `--csv` file) |
 
@@ -991,7 +992,10 @@ itself.
 
 `scripts/` holds job scripts for three studies on 16–128 CPU or GPU nodes:
 every algorithm (`algos`), concurrent groups via `--split-mask` (`split`), and
-algorithm tunables (`tunables`). `plots/plot_collage.py` turns their CSV
+algorithm tunables (`tunables`). A fourth job, `nccl`, runs NVIDIA's
+nccl-tests on the same GPU nodes and placement. Its results are plotted as a
+baseline next to collage's algorithms and native MPI (`tools/nccl2collage.py`
+converts them). `plots/plot_collage.py` turns their CSV
 output into figures. Build, submission and plotting are described in
 [scripts/README.md](scripts/README.md).
 
